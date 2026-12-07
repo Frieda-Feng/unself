@@ -256,3 +256,52 @@ describe('DELETE 权限 / 404 / 401', () => {
     expect(res.status).toBe(401);
   });
 });
+
+/**
+ * 生命周期端点与软删的交接（#364 验收项「/life/purge 后库里无残留」）。
+ * 导出是备份语义，软删行必须留在导出里：只留未删行会让恢复丢数据。
+ */
+describe('软删与生命周期端点', () => {
+  it('导出保留软删行，连带其删除流水', async () => {
+    const { makeToken } = await mintSetup(env);
+    const token = await makeToken({ sub: 'u_a' });
+    seedEvent(db, { id: 'evt_1', organizerId: 'u_a', version: 3 });
+
+    const deleted = await deleteEvent('evt_1', { baseVersion: 3 }, authHeaders(token));
+    expect(deleted.status).toBe(200);
+
+    const res = await app.request('https://calendar.example/life/export', { headers: authHeaders(token) }, env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      tables: {
+        calendar_events: { rows: { id: string; deleted_at: number | null }[] };
+        calendar_event_changes: { rows: { event_id: string; changed_fields: string }[] };
+      };
+    };
+    const exported = body.tables.calendar_events.rows.find((row) => row.id === 'evt_1');
+    expect(exported).toBeDefined();
+    expect(exported?.deleted_at).not.toBeNull();
+    expect(body.tables.calendar_event_changes.rows).toHaveLength(1);
+    expect(body.tables.calendar_event_changes.rows[0]?.changed_fields).toBe('["deleted"]');
+  });
+
+  it('purge 清空三张表：软删行、删除流水与订阅令牌都不留', async () => {
+    const { makeToken } = await mintSetup(env);
+    const token = await makeToken({ sub: 'u_a' });
+    seedEvent(db, { id: 'evt_1', organizerId: 'u_a', version: 3 });
+    await deleteEvent('evt_1', { baseVersion: 3 }, authHeaders(token));
+    db.run(
+      'INSERT INTO calendar_feed_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)',
+      'u_a',
+      'f'.repeat(64),
+      1_700_000_000_002,
+    );
+
+    const res = await app.request('https://calendar.example/life/purge', { method: 'POST', headers: authHeaders(token) }, env);
+    expect(res.status).toBe(200);
+
+    expect(db.query('SELECT * FROM calendar_events')).toHaveLength(0);
+    expect(db.query('SELECT * FROM calendar_event_changes')).toHaveLength(0);
+    expect(db.query('SELECT * FROM calendar_feed_tokens')).toHaveLength(0);
+  });
+});

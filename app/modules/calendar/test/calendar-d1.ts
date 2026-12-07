@@ -102,5 +102,16 @@ class SqliteD1Statement {
 export function createD1Adapter(sqlite: DatabaseSync): D1Database {
   return {
     prepare: (sql: string) => new SqliteD1Statement(sqlite, sql),
+    /**
+     * D1 `batch` 在服务端是单事务；测试侧只需逐个执行，不额外包 BEGIN/COMMIT
+     * （D1 本身没有这两个语句，见 AGENTS.md「已知坑」）。
+     */
+    async batch(statements: { all(): Promise<unknown> }[]): Promise<unknown[]> {
+      const results: unknown[] = [];
+      for (const statement of statements) {
+        results.push(await statement.all());
+      }
+      return results;
+    },
   } as unknown as D1Database;
 }
